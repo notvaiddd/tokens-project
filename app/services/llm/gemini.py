@@ -2,16 +2,16 @@
 Gemini LLM Provider
 -------------------
 Concrete implementation of BaseLLMProvider using Google's Gemini API
-via the `google-generativeai` SDK.
+via the `google-genai` SDK (the current, actively maintained package).
 
 Setup
 -----
 1. Install the SDK:
-       pip install google-generativeai
+       pip install google-genai
 
 2. Set the environment variable in your .env file:
        GEMINI_API_KEY=your-gemini-api-key-here
-       GEMINI_MODEL=gemini-1.5-pro        # optional, defaults below
+       GEMINI_MODEL=gemini-2.0-flash        # optional, defaults below
 
 3. Use it:
        from app.services.llm.gemini import GeminiProvider
@@ -33,16 +33,18 @@ logger = logging.getLogger("agentloop_breaker")
 # so the rest of the app still starts even if the package is not installed.
 # --------------------------------------------------------------------------
 try:
-    import google.generativeai as genai  # type: ignore[import]
+    from google import genai                        # type: ignore[import]
+    from google.genai import types as genai_types   # type: ignore[import]
     _GENAI_AVAILABLE = True
 except ImportError:  # pragma: no cover
-    genai = None  # type: ignore[assignment]
+    genai = None            # type: ignore[assignment]
+    genai_types = None      # type: ignore[assignment]
     _GENAI_AVAILABLE = False
 
 
 class GeminiProvider(BaseLLMProvider):
     """
-    LLM provider backed by Google Gemini.
+    LLM provider backed by Google Gemini (google-genai SDK).
 
     Parameters
     ----------
@@ -50,11 +52,11 @@ class GeminiProvider(BaseLLMProvider):
         Gemini API key.  If not supplied, read from the ``GEMINI_API_KEY``
         environment variable.
     model:
-        Default model to use (e.g. ``"gemini-1.5-pro"``).  Can be overridden
+        Default model to use (e.g. ``"gemini-2.0-flash"``).  Can be overridden
         per-call via the ``model`` keyword argument of ``chat`` / ``stream_chat``.
     """
 
-    DEFAULT_MODEL = "gemini-1.5-pro"
+    DEFAULT_MODEL = "gemini-2.0-flash"
 
     def __init__(
         self,
@@ -63,8 +65,8 @@ class GeminiProvider(BaseLLMProvider):
     ) -> None:
         if not _GENAI_AVAILABLE:
             raise ImportError(
-                "The 'google-generativeai' package is required for GeminiProvider. "
-                "Install it with:  pip install google-generativeai"
+                "The 'google-genai' package is required for GeminiProvider. "
+                "Install it with:  pip install google-genai"
             )
 
         self._api_key: str = api_key or os.environ.get("GEMINI_API_KEY", "")
@@ -80,68 +82,65 @@ class GeminiProvider(BaseLLMProvider):
             or self.DEFAULT_MODEL
         )
 
-        # Configure the SDK once
-        genai.configure(api_key=self._api_key)
+        # Create a single async-capable client reused across all calls
+        self._client = genai.Client(api_key=self._api_key)
         logger.info("GeminiProvider initialised with model=%s", self._default_model)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _build_model(self, model: Optional[str] = None) -> "genai.GenerativeModel":
-        """Return a GenerativeModel for the requested (or default) model name."""
-        return genai.GenerativeModel(model or self._default_model)
-
     @staticmethod
-    def _to_gemini_history(
+    def _to_gemini_contents(
         messages: List[Dict[str, Any]],
-    ) -> tuple[List[Dict[str, Any]], str]:
+    ) -> tuple[Optional[str], List["genai_types.ContentDict"]]:
         """
-        Convert OpenAI-style messages into Gemini's format.
+        Convert OpenAI-style messages into the google-genai Content format.
 
         Returns
         -------
-        history:
-            All messages except the final user turn, in Gemini format.
-        last_user_message:
-            The content of the last user message to send as the new prompt.
+        system_instruction:
+            Extracted system prompt (or None if absent).
+        contents:
+            Remaining turns as a list of Content dicts for the API call.
         """
-        gemini_messages: List[Dict[str, Any]] = []
+        system_instruction: Optional[str] = None
+        contents: List[genai_types.ContentDict] = []
+
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
 
-            # Gemini uses "user" and "model" roles
-            if role == "assistant":
-                role = "model"
-            elif role == "system":
-                # Prepend system prompts as a user turn so Gemini sees them
-                role = "user"
+            if role == "system":
+                # google-genai surfaces this as a separate system_instruction field
+                system_instruction = content
+                continue
 
-            gemini_messages.append({"role": role, "parts": [content]})
+            # google-genai uses "user" and "model" roles
+            genai_role = "model" if role == "assistant" else "user"
+            contents.append(
+                genai_types.Content(
+                    role=genai_role,
+                    parts=[genai_types.Part(text=content)],
+                )
+            )
 
-        # The last message must be the user's prompt
-        if gemini_messages and gemini_messages[-1]["role"] == "user":
-            last_prompt = gemini_messages[-1]["parts"][0]
-            history = gemini_messages[:-1]
-        else:
-            # Fallback: treat everything as history and send an empty prompt
-            last_prompt = ""
-            history = gemini_messages
+        return system_instruction, contents
 
-        return history, last_prompt
-
-    def _generation_config(
+    def _build_config(
         self,
         temperature: float,
         max_tokens: Optional[int],
+        system_instruction: Optional[str] = None,
         **kwargs: Any,
-    ) -> "genai.types.GenerationConfig":
+    ) -> "genai_types.GenerateContentConfig":
         cfg: Dict[str, Any] = {"temperature": temperature}
         if max_tokens is not None:
             cfg["max_output_tokens"] = max_tokens
+        if system_instruction:
+            cfg["system_instruction"] = system_instruction
         cfg.update(kwargs)
-        return genai.types.GenerationConfig(**cfg)
+        return genai_types.GenerateContentConfig(**cfg)
 
     # ------------------------------------------------------------------
     # BaseLLMProvider implementation
@@ -157,18 +156,20 @@ class GeminiProvider(BaseLLMProvider):
         **kwargs: Any,
     ) -> str:
         """Non-streaming single-turn chat completion via Gemini."""
-        gen_model = self._build_model(model)
-        history, last_prompt = self._to_gemini_history(messages)
-        config = self._generation_config(temperature, max_tokens)
+        system_instruction, contents = self._to_gemini_contents(messages)
+        config = self._build_config(temperature, max_tokens, system_instruction, **kwargs)
 
-        chat_session = gen_model.start_chat(history=history)
-        response = await chat_session.send_message_async(last_prompt, generation_config=config)
-        text: str = response.text
+        response = await self._client.aio.models.generate_content(
+            model=model or self._default_model,
+            contents=contents,
+            config=config,
+        )
+
+        text: str = response.text or ""
         logger.info(
-            "GeminiProvider.chat completed. model=%s, prompt_tokens=%s, candidates_tokens=%s",
+            "GeminiProvider.chat completed. model=%s, usage=%s",
             model or self._default_model,
-            getattr(response.usage_metadata, "prompt_token_count", "?"),
-            getattr(response.usage_metadata, "candidates_token_count", "?"),
+            getattr(response, "usage_metadata", "?"),
         )
         return text
 
@@ -182,18 +183,14 @@ class GeminiProvider(BaseLLMProvider):
         **kwargs: Any,
     ) -> AsyncGenerator[str, None]:
         """Streaming single-turn chat completion via Gemini."""
-        gen_model = self._build_model(model)
-        history, last_prompt = self._to_gemini_history(messages)
-        config = self._generation_config(temperature, max_tokens)
+        system_instruction, contents = self._to_gemini_contents(messages)
+        config = self._build_config(temperature, max_tokens, system_instruction, **kwargs)
 
-        chat_session = gen_model.start_chat(history=history)
-        response_stream = await chat_session.send_message_async(
-            last_prompt,
-            generation_config=config,
-            stream=True,
-        )
-
-        async for chunk in response_stream:
+        async for chunk in await self._client.aio.models.generate_content_stream(
+            model=model or self._default_model,
+            contents=contents,
+            config=config,
+        ):
             if chunk.text:
                 yield chunk.text
 
@@ -208,10 +205,12 @@ class GeminiProvider(BaseLLMProvider):
         falling back to the shared word-split estimator.
         """
         try:
-            gen_model = self._build_model()
-            _, last_prompt = self._to_gemini_history(messages)
-            # count_tokens accepts a plain string
-            result = gen_model.count_tokens(last_prompt)
+            _, contents = self._to_gemini_contents(messages)
+            # count_tokens is synchronous in the google-genai SDK
+            result = self._client.models.count_tokens(
+                model=self._default_model,
+                contents=contents,
+            )
             return result.total_tokens
         except Exception as exc:
             logger.warning(

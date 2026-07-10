@@ -7,7 +7,8 @@ from pydantic_settings import BaseSettings
 
 from app.apis.v1.proxy import router as proxy_router
 from app.services.loop_detector import LoopDetector
-from app.services.llm_client import LLMClient
+from app.services.llm.gemini import GeminiProvider
+from app.config.dependencies import set_llm_provider
 
 # Setup log formatting
 logging.basicConfig(
@@ -18,9 +19,9 @@ logger = logging.getLogger("agentloop_breaker")
 
 class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379"
-    upstream_api_url: str = "https://api.openai.com/v1"
-    upstream_api_key: str = ""
     embedding_model_name: str = "all-MiniLM-L6-v2"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-1.5-pro"
 
     class Config:
         env_file = ".env"
@@ -65,21 +66,23 @@ async def lifespan(app: FastAPI):
         logger.critical(f"Critical error loading embedding model '{settings.embedding_model_name}': {e}")
         raise e
 
-    # 3. Setup LLM client
-    llm_client = LLMClient(
-        upstream_url=settings.upstream_api_url,
-        default_api_key=settings.upstream_api_key
+    # 3. Initialise LLM provider (singleton – created once for the entire app lifetime)
+    llm_provider = GeminiProvider(
+        api_key=settings.gemini_api_key or None,
+        model=settings.gemini_model or None,
     )
+    await llm_provider.on_startup()
+    set_llm_provider(llm_provider)
 
     # Store state
     app.state.redis_client = redis_client
     app.state.loop_detector = loop_detector
-    app.state.llm_client = llm_client
 
     yield
 
     # Shutdown logic
     logger.info("Cleaning up connections...")
+    await llm_provider.on_shutdown()
     if redis_client:
         try:
             redis_client.close()
@@ -125,5 +128,5 @@ async def health_check():
         "status": "healthy",
         "redis_connection": redis_status,
         "embedding_model": settings.embedding_model_name,
-        "upstream_api_url": settings.upstream_api_url
+        "llm_provider": settings.gemini_model,
     }

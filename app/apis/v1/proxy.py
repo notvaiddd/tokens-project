@@ -1,11 +1,13 @@
 import uuid
 import logging
-from typing import Optional
-from fastapi import APIRouter, Header, Request, HTTPException
+from typing import AsyncGenerator, Optional
+from fastapi import APIRouter, Depends, Header, Request, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.schemas.proxy import ChatCompletionRequest
 from app.services.context_pruner import ContextPruner
+from app.services.llm.base import BaseLLMProvider
+from app.config.dependencies import get_llm_provider
 
 router = APIRouter()
 logger = logging.getLogger("agentloop_breaker")
@@ -14,6 +16,7 @@ logger = logging.getLogger("agentloop_breaker")
 async def proxy_chat_completions(
     request: Request,
     payload: ChatCompletionRequest,
+    llm_provider: BaseLLMProvider = Depends(get_llm_provider),
     x_agent_session_id: Optional[str] = Header(None, alias="X-Agent-Session-ID"),
     authorization: Optional[str] = Header(None)
 ):
@@ -29,14 +32,13 @@ async def proxy_chat_completions(
     else:
         logger.info(f"Processing request for session ID: {session_id}")
 
-    # 2. Extract services from application state
+    # 2. Extract loop detector from application state
     loop_detector = getattr(request.app.state, "loop_detector", None)
-    llm_client = getattr(request.app.state, "llm_client", None)
 
-    if not loop_detector or not llm_client:
+    if not loop_detector:
         raise HTTPException(
             status_code=500,
-            detail="Internal services (Loop Detector / LLM Client) not fully initialized on server start."
+            detail="Internal service (Loop Detector) not fully initialized on server start."
         )
 
     # 3. Read messages
@@ -82,10 +84,18 @@ async def proxy_chat_completions(
     if authorization and authorization.startswith("Bearer "):
         upstream_key = authorization[len("Bearer "):].strip()
 
-    # 6. Stream from Upstream
-    async def response_streamer():
-        async for chunk in llm_client.stream_chat_completion(outbound_payload, api_key=upstream_key):
-            yield chunk
+    # 6. Stream from the LLM provider
+    # Convert messages to the plain-dict format the provider expects
+    outbound_messages = outbound_payload["messages"]
+
+    async def response_streamer() -> AsyncGenerator[str, None]:
+        async for chunk in llm_provider.stream_chat(outbound_messages):
+            # Wrap each text chunk in SSE format so clients receive a
+            # standard text/event-stream response.
+            import json as _json
+            sse_event = _json.dumps({"choices": [{"delta": {"content": chunk}}]})
+            yield f"data: {sse_event}\n\n"
+        yield "data: [DONE]\n\n"
 
     return StreamingResponse(
         response_streamer(), 

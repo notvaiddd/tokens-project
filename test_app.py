@@ -30,13 +30,10 @@ class TestAgentLoopBreaker(TestCase):
         """
         client = TestClient(app)
         
-        async def mock_stream(payload, api_key=None):
-            yield "data: " + json.dumps({
-                "choices": [{"delta": {"content": "The capital of France is Paris."}}]
-            }) + "\n\n"
-            yield "data: [DONE]\n\n"
+        async def mock_stream(self, messages, **kwargs):
+            yield "The capital of France is Paris."
 
-        with patch("app.services.llm_client.LLMClient.stream_chat_completion", side_effect=mock_stream):
+        with patch("app.services.llm.gemini.GeminiProvider.stream_chat", mock_stream):
             headers = {"X-Agent-Session-ID": "session-unique-1"}
             payload = {
                 "model": "gpt-4",
@@ -58,21 +55,16 @@ class TestAgentLoopBreaker(TestCase):
         """
         client = TestClient(app)
         
-        async def mock_stream(payload, api_key=None):
-            # Verify the context was pruned and warning message is present
-            messages = payload["messages"]
+        async def mock_stream(self, messages, **kwargs):
+            messages_list = list(messages)
             system_warning_appended = any(
-                "SYSTEM INTERVENTION" in msg.get("content", "") 
-                for msg in messages
+                "SYSTEM INTERVENTION" in msg.get("content", "")
+                for msg in messages_list
             )
             self.assertTrue(system_warning_appended)
-            
-            yield "data: " + json.dumps({
-                "choices": [{"delta": {"content": "Warning: Loop mitigated."}}]
-            }) + "\n\n"
-            yield "data: [DONE]\n\n"
+            yield "Warning: Loop mitigated."
 
-        with patch("app.services.llm_client.LLMClient.stream_chat_completion", side_effect=mock_stream):
+        with patch("app.services.llm.gemini.GeminiProvider.stream_chat", mock_stream):
             headers = {"X-Agent-Session-ID": "session-unique-2"}
             
             # 1st call: Initial request
